@@ -27,6 +27,13 @@ local token, chat, start_html, end_html, media_path = "", "", "", "", ""
 local enable_start, enable_end, delete_start = true, false, false
 local media_mode = "file"
 local sent_start
+local pending_delete
+local function cancel_delete_retry()
+    if pending_delete then
+        obs.timer_remove(pending_delete)
+        pending_delete=nil
+    end
+end
 local MAX_ROWS = 16
 local prefixes = {"start", "end"}
 local cached = {}
@@ -86,7 +93,7 @@ local function curl_config(method, payload, field, path, caption)
         c=c.."header = "..config_value("Content-Type: application/json").."\n"
           .."data-binary = "..config_value("@"..payload).."\n"
     end
-    return c.."write-out = "..config_value("\n__CURL_EXIT__%{exitcode}").."\n"
+    return c.."write-out = "..config_value("\n__CURL_HTTP__%{http_code}\n__CURL_EXIT__%{exitcode}").."\n"
 end
 -- Return success, confirmed rejection (safe text fallback), or uncertain.
 local function request(method, body, field, path, caption)
@@ -109,10 +116,28 @@ local function request(method, body, field, path, caption)
     if ok and h then response=h:read("*a"); h:close() end
     os.remove(cfg)
     if datafile then os.remove(datafile) end
-    if response and response:find('"ok"%s*:%s*true') then return response,"ok" end
-    if response and response:match("__CURL_EXIT__26%s*$") then return nil,"local" end
+    local confirmed=response and response:find('"ok"%s*:%s*true')
+    local exit=response and response:match("__CURL_EXIT__(%d+)%s*$")
+    local http=response and response:match("__CURL_HTTP__(%d%d%d)")
     local code=response and response:match('"error_code"%s*:%s*(%d+)')
     local rejected=response and response:find('"ok"%s*:%s*false') and code
+    if method=="deleteMessage" then
+        -- Repeating deletion of the same captured message ID cannot publish a duplicate.
+        if confirmed and response:find('"result"%s*:%s*true') then return response,"ok" end
+        local description=response and response:match('"description"%s*:%s*"([^"]*)"')
+        if rejected and code=="400" and description then
+            description=description:lower()
+            if description=="bad request: message to delete not found" or description=="message to delete not found" then
+                return response,"absent"
+            end
+        end
+        local status=rejected and code or (http and tonumber(http)>=400 and http)
+        if status then return nil,status:match("^5%d%d$") and "retry" or "rejected","HTTP/API "..status end
+        local transient={["6"]=true,["7"]=true,["18"]=true,["28"]=true,["52"]=true,["55"]=true,["56"]=true}
+        return nil,(not exit or exit=="0" or transient[exit]) and "retry" or "local",exit and ("curl "..exit) or "нет кода ответа"
+    end
+    if confirmed then return response,"ok" end
+    if exit=="26" then return nil,"local" end
     obs.script_log(obs.LOG_WARNING,"Telegram "..method..": "..(rejected and ("API "..code) or "нет подтверждения; повтор не выполняется."))
     -- A 5xx/429 response is not a suitable trigger for immediate retry.
     if rejected and (code=="400" or code=="413" or code=="415") then return nil,"rejected" end
@@ -156,14 +181,43 @@ local function send(message,is_start,override_media)
         response=text_send(message)
     end
     local id=response and tonumber(response:match('"message_id"%s*:%s*(%d+)'))
-    if is_start and id then sent_start=id end
+    if is_start and id then
+        cancel_delete_retry()
+        sent_start={id=id,chat=chat,token=token}
+    end
     return id
 end
 local function delete_previous()
-    if sent_start and chat~="" then
-        local r=request("deleteMessage",string.format('{"chat_id":"%s","message_id":%d}',json(chat),sent_start))
-        if r then sent_start=nil end
+    local p=sent_start
+    if not p or pending_delete then return end
+    if chat~=p.chat or token~=p.token or chat=="" then
+        sent_start=nil
+        obs.script_log(obs.LOG_WARNING,"Telegram: настройки канала или бота изменились; старый анонс не удаляется.")
+        return
     end
+    local payload=string.format('{"chat_id":"%s","message_id":%d}',json(p.chat),p.id)
+    local function finish(r,reason,detail)
+        if sent_start==p then sent_start=nil end
+        if reason=="absent" then
+            obs.script_log(obs.LOG_INFO,"Telegram: анонс уже отсутствует.")
+        elseif r then
+            obs.script_log(obs.LOG_INFO,"Telegram: анонс удалён.")
+        else
+            obs.script_log(obs.LOG_WARNING,"Telegram: удаление анонса не подтверждено ("..(detail or reason or "неизвестно").."); проверьте канал.")
+        end
+    end
+    local r,reason,detail=request("deleteMessage",payload)
+    if reason~="retry" then finish(r,reason,detail);return end
+    obs.script_log(obs.LOG_INFO,"Telegram: нет подтверждения удаления ("..(detail or "неизвестно").."); одна повторная попытка через 1,5 сек.")
+    local retry
+    retry=function()
+        if pending_delete~=retry then return end
+        cancel_delete_retry()
+        if sent_start~=p or not delete_start or chat~=p.chat or token~=p.token then return end
+        finish(request("deleteMessage",payload))
+    end
+    pending_delete=retry
+    obs.timer_add(retry,1500)
 end
 local function valid_url(s)
     return s:match("^https?://[^%s<>\"']+$") or s:match("^tg://[^%s<>\"']+$")
@@ -907,6 +961,10 @@ function script_update(s)
     enable_start=obs.obs_data_get_bool(s,"enable_start")
     enable_end=obs.obs_data_get_bool(s,"enable_end")
     delete_start=obs.obs_data_get_bool(s,"delete_start_message")
+    if pending_delete and (not delete_start or not sent_start or chat~=sent_start.chat or token~=sent_start.token) then
+        cancel_delete_retry()
+        sent_start=nil
+    end
     start_html=migrate_message(s,"start")
     end_html=migrate_message(s,"end")
     obs.obs_data_addref(s)
@@ -927,6 +985,7 @@ function script_load(settings)
     obs.obs_frontend_add_event_callback(on_event)
 end
 function script_unload()
+    cancel_delete_retry()
     cancel_frame()
     obs.obs_frontend_remove_event_callback(on_event)
     if active_editor then cleanup_editor() end

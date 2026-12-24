@@ -8,7 +8,7 @@ An OBS Lua script for Telegram live-stream announcements. Based on rjdesidia/Liv
 - Standard Unicode emoji picker with 96 color previews. Telegram displays emoji using its own client rendering.
 - Three announcement media modes: local picture/GIF, no media, or one random program-output screenshot 5–20 seconds after streaming starts (OBS 29+). The screenshot is saved in OBS's normal screenshot directory. Stopping early cancels pending capture; if capture fails, the announcement falls back to text.
 - Optional category and stream title above the announcement. Automatic Twitch uses only a public channel login (DecAPI may cache for 3 minutes); YouTube, Kick and any other OBS service are supported with manual metadata fields. These other platforms do not have automatic metadata integration in this release. Failed lookups omit the unavailable field.
-- Delete the original announcement when the stream stops, if enabled.
+- Delete the original announcement when the stream stops, if enabled. A transient failure triggers one delayed retry for the same message only; an already absent message is treated as deleted. Unconfirmed deletion is reported in the OBS script log.
 
 ## Install
 
@@ -58,7 +58,7 @@ If you enjoy this script, you can support the developers by following and subscr
 - Панель из 96 стандартных эмодзи и цветные обозначения Twitch, YouTube, Kick (не кастомные логотипы Telegram).
 - Три режима медиа: собственная картинка/GIF, случайный кадр текущего выхода OBS через 5–20 секунд после старта или текст без вложения. При сбое кадра отправляется текст.
 - Независимые настройки названия стрима и категории: название выше категории с отступом, категория с подписью «Категория:». Автоматические данные Twitch по публичному нику; для YouTube, Kick и других площадок ввод вручную.
-- Автоматическое удаление анонса после остановки стрима и опциональное сообщение о завершении.
+- Автоматическое удаление анонса после остановки стрима и опциональное сообщение о завершении. При временной ошибке выполняется одна отложенная попытка удаления того же сообщения; если анонса уже нет, это считается успехом. Неподтверждённое удаление отмечается в журнале скрипта OBS.
 - Проверка метаданных и локального кадра без отправки поста в Telegram.
 
 ## Установка
